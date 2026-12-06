@@ -1,0 +1,11 @@
+name = "struix-edge-worker"
+main = "src/index.js"
+compatibility_date = "2024-12-01"
+
+[triggers]
+# Runs due Batch Restock checks automatically every 5 minutes on Cloudflare Edge
+crons = ["*/5 * * * *", "0 22 * * *"] # every 5m: restocks | daily 22:00 UTC (6:00 AM PHT): insights
+
+[vars]
+RESEND_FROM_EMAIL = "STRUIX POS <onboarding@resend.dev>"
+AUTO_APPLY_DUE_RESTOCKS = "true"
