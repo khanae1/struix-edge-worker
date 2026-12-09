@@ -354,6 +354,10 @@ async function runDueRestocks(env, autoApplyOverride = null) {
 // ---------------------------------------------------------------------------
 
 async function proxyToRender(request, url, env) {
+  // Block public/Flutter triggers — only server-to-server calls with X-Struix-Secret are allowed.
+  if (!checkSecret(request, env)) {
+    return json({ error: "Unauthorized — daily AI insights run automatically on schedule." }, 401);
+  }
   const renderBase = (env.RENDER_INSIGHTS_URL || "").replace(/\/+$/, "");
   if (!renderBase) {
     return json({ error: "RENDER_INSIGHTS_URL is not configured in Cloudflare Secrets" }, 503);
@@ -377,24 +381,51 @@ async function proxyToRender(request, url, env) {
 // WORKER ENTRYPOINT (HTTP + CRON)
 // ---------------------------------------------------------------------------
 
+async function wakeRenderService(renderBase) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const resp = await fetch(`${renderBase}/health`, { method: "GET" });
+      if (resp.ok) return true;
+    } catch (err) {
+      console.warn(`Render wake attempt ${attempt} failed:`, String(err));
+    }
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+  return false;
+}
+
 async function runDailyInsightsForAllCompanies(env) {
   const renderBase = (env.RENDER_INSIGHTS_URL || "").replace(/\/+$/, "");
-  if (!renderBase) return;
-  const companies = await sbFetch(env, "/rest/v1/companies?select=id");
-  for (const c of companies || []) {
-    if (!c?.id) continue;
-    try {
-      await fetch(`${renderBase}/api/insights/run`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(env.STRUIX_API_SECRET ? { "X-Struix-Secret": env.STRUIX_API_SECRET } : {}),
-        },
-        body: JSON.stringify({ company_id: c.id }),
-      });
-    } catch {
-      // Continue with remaining companies
+  if (!renderBase) {
+    console.warn("Skipping daily insights: RENDER_INSIGHTS_URL not set");
+    return;
+  }
+  try {
+    // Wake Render free-tier dyno before dispatching company briefs
+    await wakeRenderService(renderBase);
+
+    const companies = await sbFetch(env, "/rest/v1/companies?select=id");
+    for (const c of companies || []) {
+      if (!c?.id) continue;
+      try {
+        const resp = await fetch(`${renderBase}/api/insights/run`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(env.STRUIX_API_SECRET ? { "X-Struix-Secret": env.STRUIX_API_SECRET } : {}),
+          },
+          body: JSON.stringify({ company_id: c.id }),
+        });
+        if (!resp.ok) {
+          const body = await resp.text();
+          console.error(`Daily insights failed for ${c.id} (${resp.status}):`, body);
+        }
+      } catch (err) {
+        console.error(`Daily insights error for ${c.id}:`, String(err));
+      }
     }
+  } catch (err) {
+    console.error("runDailyInsightsForAllCompanies failed:", String(err));
   }
 }
 
@@ -472,7 +503,11 @@ export default {
     if (event.cron === "0 22 * * *") {
       ctx.waitUntil(runDailyInsightsForAllCompanies(env));
     } else {
-      ctx.waitUntil(runDueRestocks(env));
+      ctx.waitUntil(
+        runDueRestocks(env).catch((err) => {
+          console.error("runDueRestocks cron error:", String(err));
+        })
+      );
     }
   },
 };
